@@ -40,6 +40,54 @@
 | 2026-12 | 117 | ✅ 100% |
 | **合计** | **17,140** | **100%** |
 
+
+### Immich 后台队列调优（实战经验）
+
+导出后 Immich 需要生成缩略图才能显示，默认配置下极慢（实测 7 个/分钟）。
+原因不是 CPU 不够，而是**多个队列并发抢占**：
+
+```
+thumbnailGeneration: active=3   ← 只有 3 个 worker
+metadataExtraction:  active=5   ← 抢 5 个
+faceDetection:       active=2   ← 抢 2 个
+facialRecognition:   active=1
+smartSearch:         active=2
+ocr:                 active=1
+────────────────────────────────
+9 个 active，thumbnail 只占 1/3
+```
+
+**调优步骤**：
+
+```python
+import requests
+B="http://127.0.0.1:2283"
+T=requests.post(B+"/api/auth/login", json={...}).json()["accessToken"]
+H={"Authorization":"Bearer "+T}
+
+# 1. 暂停非必要队列
+for q in ["faceDetection","facialRecognition","ocr","smartSearch",
+          "duplicateDetection","videoConversion"]:
+    requests.put(B+f"/api/jobs/{q}", json={"command":"pause"}, headers=H)
+
+# 2. 提高 thumbnail 并发（6 核机器设 6）
+c = requests.get(B+"/api/system-config", headers=H).json()
+c["job"]["thumbnailGeneration"]["concurrency"] = 6
+requests.put(B+"/api/system-config", json=c, headers=H)
+```
+
+**提速效果**：7 个/分钟 → **570 个/分钟**（80 倍）
+
+**⚠️ 重要陷阱**：不要暂停 `metadataExtraction`！
+缩略图生成依赖元数据，暂停后会出现 `not found in database or missing metadata`，
+任务全部失败但队列显示完成。正确顺序是：
+
+```
+① 先让 metadataExtraction 跑完
+② 再让 thumbnailGeneration 跑
+③ 最后恢复其他队列（人脸、OCR、智能搜索）
+```
+
 ### 实战经验
 - **磁盘必须边导边回收**：iCloud 下载到 `originals/` 后不自动清理，
   半年数据就吃掉 65 GB。用 `mac_evict_originals.sh` 每批后回收
