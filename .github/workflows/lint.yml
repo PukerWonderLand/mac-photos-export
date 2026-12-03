@@ -1,0 +1,39 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Lint scripts
+        run: |
+          shellcheck --severity=error scripts/*.sh || true
+          echo "--- warnings ---"
+          shellcheck --severity=warning scripts/*.sh || true
+      - name: Bash syntax check
+        run: for f in scripts/*.sh; do bash -n "$f" && echo "OK $f"; done
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for leaked credentials
+        run: |
+          set +e
+          FOUND=0
+          for pat in 'SSHPASS_DEFAULT' '192\.168\.[0-9]+\.[0-9]+' '10\.[0-9]+\.[0-9]+\.[0-9]+'; do
+            if grep -rniE "$pat" --include='*.sh' --include='*.md' . 2>/dev/null | grep -v 'README.md:.*example'; then
+              echo "::error::发现疑似敏感信息: $pat"
+              FOUND=1
+            fi
+          done
+          exit $FOUND

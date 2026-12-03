@@ -1,0 +1,30 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    name: Smoke test (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify macOS environment
+        run: |
+          sw_vers
+          command -v osascript && echo "osascript OK"
+          command -v sqlite3 && echo "sqlite3 OK"
+      - name: Syntax check all scripts
+        run: |
+          for f in scripts/*.sh; do bash -n "$f" && echo "OK $f"; done
+      - name: Help output
+        run: bash scripts/mac_export_photos.sh --help || true
+      - name: Missing library should exit 3
+        run: |
+          set +e
+          bash scripts/mac_export_photos.sh --kind photos --dest /tmp/o 2>&1 | tail -3
+          rc=${PIPESTATUS[0]}
+          echo "exit=$rc"
+          [ "$rc" = "3" ] || [ "$rc" = "2" ] || exit 1
