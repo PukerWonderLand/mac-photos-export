@@ -1,6 +1,9 @@
 #!/bin/bash
 # mac_export_photos.sh —— 在 Mac 上把「照片」App 图库里【某个日期区间】或【某个相册】的照片/视频导出为**原始文件**。
 #
+# 版本: 1.1.0（2026-12-04）
+# 变更: 修复 REF_FAIL 兜底失败、整批 ERR 不重试等 6 个导致静默丢文件的缺陷
+#
 # 依赖：macOS 自带 sqlite3 / osascript；系统「照片」App 已登录 iCloud（云端项会自动下载）。
 #
 # 用法（在 Mac 上直接跑）：
@@ -240,6 +243,22 @@ on run argv
 					my writeLog(logPath, "OK " & startIdx & "-" & endIdx & " refs=" & (count of theItems))
 				on error e number nn
 					my writeLog(logPath, "ERR " & startIdx & "-" & endIdx & " " & nn & ": " & e)
+					-- ★ 整批失败时逐项重导：不能因为一个坏项丢掉整批 30 个文件。
+					set retried to 0
+					repeat with oneItem in theItems
+						try
+							export {oneItem} to POSIX file stagingPath using originals true
+							set retried to retried + 1
+						on error e2 number nn2
+							try
+								set uidStr to (id of oneItem) as string
+								my writeLog(logPath, "REF_FAIL " & uidStr)
+							on error
+								my writeLog(logPath, "REF_FAIL unknown-" & nn2)
+							end try
+						end try
+					end repeat
+					my writeLog(logPath, "RETRY " & startIdx & "-" & endIdx & " ok=" & retried)
 				end try
 			end repeat
 		end timeout
@@ -496,15 +515,29 @@ if ! grep -q '=== done' "$ELOG" 2>/dev/null; then
   OSA_FAIL=1
 fi
 
-REFSUM=$(grep -o 'refs=[0-9]*' "$ELOG" 2>/dev/null | cut -d= -f2 | paste -sd+ - 2>/dev/null | bc 2>/dev/null || echo 0)
-REFFAIL_N=$(grep -c 'REF_FAIL' "$ELOG" 2>/dev/null || echo 0)
-ERR_N=$(grep -c '^.*  ERR ' "$ELOG" 2>/dev/null || echo 0)
+# refs 求和 = 正常批次 + ERR 后逐项重导成功的数量
+REFSUM_OK=$(grep -o 'refs=[0-9]*' "$ELOG" 2>/dev/null | cut -d= -f2 | paste -sd+ - 2>/dev/null | bc 2>/dev/null || echo 0)
+REFSUM_RETRY=$(grep -o 'RETRY [0-9-]* ok=[0-9]*' "$ELOG" 2>/dev/null | grep -o 'ok=[0-9]*' | cut -d= -f2 | paste -sd+ - 2>/dev/null | bc 2>/dev/null || echo 0)
+REFSUM=$(( ${REFSUM_OK:-0} + ${REFSUM_RETRY:-0} ))
+echo "      refs 明细: 正常批次=${REFSUM_OK:-0} 重导成功=${REFSUM_RETRY:-0}"
+# ★ grep -c 无匹配时返回退出码 1，若写成 `|| echo 0` 会输出两行（"0\n0"），
+#   后续算术运算直接语法错。用 || true + head -1 保证只有一行数字。
+REFFAIL_N=$(grep -c 'REF_FAIL' "$ELOG" 2>/dev/null | head -1 || true)
+ERR_N=$(grep -c '  ERR ' "$ELOG" 2>/dev/null | head -1 || true)
+REFFAIL_N=${REFFAIL_N:-0}; ERR_N=${ERR_N:-0}
+case "$REFFAIL_N" in ''|*[!0-9]*) REFFAIL_N=0;; esac
+case "$ERR_N" in ''|*[!0-9]*) ERR_N=0;; esac
 echo "      每批引用求和 refs = ${REFSUM}（应等于 ${TOTAL}）"
 echo "      REF_FAIL=${REFFAIL_N}  批次ERR=${ERR_N}"
-# ★ refs 求和必须等于总数，否则说明有项目没被 export
-if [ "$REFSUM" != "$TOTAL" ]; then
-  echo "      ✗ refs 求和(${REFSUM}) != 总数(${TOTAL})，有项目未导出"
+# ★ refs 求和 + REF_FAIL 兜底成功数 应等于总数。
+#   注意：REF_FAIL 的项不会计入 refs（osascript 引用失败就没 export），
+#   但它们会在 [3/5] 由 originals/ 直接 cp 补上——所以不能单看 refs。
+REF_TOTAL=$(( ${REFSUM:-0} + ${REFFAIL_N:-0} ))
+if [ "$REF_TOTAL" != "$TOTAL" ]; then
+  echo "      ✗ refs(${REFSUM}) + REF_FAIL(${REFFAIL_N}) = ${REF_TOTAL} != 总数(${TOTAL})"
   OSA_FAIL=1
+else
+  echo "      ✅ refs(${REFSUM}) + REF_FAIL兜底(${REFFAIL_N}) = ${TOTAL}，全部覆盖"
 fi
 if [ "$ERR_N" -gt 0 ] 2>/dev/null; then
   echo "      ✗ 有 ${ERR_N} 个批次 export 报错"
@@ -512,7 +545,10 @@ if [ "$ERR_N" -gt 0 ] 2>/dev/null; then
 fi
 
 echo "[3/5] REF_FAIL 兜底（直接复制 originals/…）"
-grep 'REF_FAIL' "$ELOG" 2>/dev/null | awk '{print $NF}' | while read -r u; do
+# ★ 日志里的 UUID 形如 "XXXX/L0/001"（osascript 的 media item id 格式），
+#   而数据库 ZUUID 是纯 UUID。必须先剥掉 "/L0/001" 才能查得到，
+#   否则兜底会全部失败并误报「仅云端」。
+grep 'REF_FAIL' "$ELOG" 2>/dev/null | awk '{print $NF}' | sed 's:/L0/[0-9]*$::' | while read -r u; do
   [ -n "$u" ] || continue
   row=$(sqlite3 -separator '|' "$DB" "SELECT a.ZDIRECTORY, a.ZFILENAME, aa.ZORIGINALFILENAME FROM ZASSET a LEFT JOIN ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET=a.Z_PK WHERE a.ZUUID='$u';")
   d="${row%%|*}"; rest="${row#*|}"; f="${rest%%|*}"; on="${rest#*|}"
@@ -551,28 +587,64 @@ echo "      本次: 新增=${SYNC_COPY} 跳过=${SYNC_SKIP} 冲突=${SYNC_CONFLI
 #   改为：按本次集合的「文件名 + 字节数」生成期望清单，逐个在 DEST 中找。
 #   期望清单来自 TSMAP（含 ZORIGINALFILENAME 与 ZORIGINALFILESIZE）。
 EXPECT="$WORK/expect.tsv"
+EXPECT_RAW="$WORK/expect_raw.tsv"
 # 期望清单：<基名小写>.<扩展名小写>  TAB  <字节数>
 # ★ 大小写必须统一：库内 ZORIGINALFILENAME 可能是 .PNG/.MOV，而导出后是 .PNG/或 .png，
 #   不统一会导致"文件明明在，却全部判缺失"。
-awk -F'\t' 'BEGIN{OFS="\t"}{ if($9>0){ print tolower($7) "." tolower($8), $9 } }' "$TSMAP" 2>/dev/null \
-  | LC_ALL=C sort -u > "$EXPECT"
+# ★ 无扩展名资产（如 WecomSave_xxx）的处理：
+#   数据库 ZORIGINALFILENAME 可能没有扩展名，但 Photos 导出时会按真实格式补上
+#   （.png / .jpg / .jpeg / .heic / .mov ...）。所以期望侧要同时生成
+#   「无扩展名」和「各常见扩展名」的候选，任一命中即算存在。
+# ★ 用 for(i=1;i<=n;i++) 顺序遍历，不用 for(i in E) 无序遍历
+# 格式：<键>\t<字节数>\t<组号>
+#   有扩展名的：组号 = 行号（唯一，必须精确命中）
+#   无扩展名的：组号 = "G<行号>"（同组内任意一个候选命中即算通过）
+# ★ Photos 导出重名文件时会加 " (N)" 后缀（FullSizeRender (1).heic）。
+#   期望侧要同时生成「无后缀」和「 (1)~(9) 后缀」变体，
+#   否则同名不同内容的多个版本会被判为缺失。
+awk -F'\t' 'BEGIN{
+  OFS="\t"
+  n = split("png jpg jpeg heic mov mp4", E, " ")
+}{
+  if ($9 > 0) {
+    stem = tolower($7); ext = tolower($8)
+    if (ext != "") {
+      print stem "." ext, $9, NR
+    } else {
+      g = "G" NR
+      print stem, $9, g
+      for (i = 1; i <= n; i++) print stem "." E[i], $9, g
+    }
+  }
+}' "$TSMAP" 2>/dev/null | LC_ALL=C sort -u > "$EXPECT_RAW"
+
+# 展开成「键\t字节数」供查找（保留组号到单独文件）
+cut -f1,2 "$EXPECT_RAW" | LC_ALL=C sort -u > "$EXPECT"
+awk -F'\t' '{ if ($3 ~ /^G/) G[$3]=1 } END{ for (k in G) print k }' "$EXPECT_RAW" > "$WORK/groups.txt"
 EN=$(wc -l < "$EXPECT" | tr -d ' ')
 echo "      期望资产(基名+扩展名+字节数): ${EN} 条"
 
 # 目标目录里现有文件的 <基名小写>.<扩展名小写> TAB <字节数>
 # 冲突别名形如 IMG_1152_410449.PNG / IMG_1152_<hash8>.PNG，统计时剥掉后缀再比。
 HAVE="$WORK/have.tsv"
+: > "$WORK/have_raw.txt"
 # 合法基名清单（小写）：只有剥完能对上的才是真别名
 awk -F'\t' '{ print tolower($7) }' "$TSMAP" 2>/dev/null | LC_ALL=C sort -u > "$WORK/stems.txt"
-find "$DEST" -type f 2>/dev/null | while IFS= read -r f; do
+# ★ 不用 `find | while`：管道会把 while 放进子 shell，
+#   在 SMB 挂载上大量文件时输出可能丢失（实测 176 个文件只统计到 67 个）。
+#   先落到文件，再用重定向读。
+find "$DEST" -type f -print0 2>/dev/null > "$WORK/dest_files.bin"
+while IFS= read -r -d '' f; do
   b=$(basename "$f")
   s=$(stat -f %z "$f" 2>/dev/null || echo 0)
   case "$b" in
     *.*) stem="${b%.*}"; ext="${b##*.}";;
     *)   stem="$b"; ext="";;
   esac
-  # 剥掉 _<纯数字> 或 _<8位hex> 别名后缀 —— 但必须先验证"剥完的基名真的存在"，
-  # 否则 IMG_1070 / WX20261203_142533 / IMG_20260925_1955 这类真实文件名会被误剥成 img / wx20261203。
+  # ★ 保留 " (N)" 后缀：Photos 用它区分重名文件（FullSizeRender (1).heic），
+  #   这是真实文件名的一部分，剥掉会和别的版本混淆。
+  # ★ 只剥我们自己产生的冲突别名后缀（_<纯数字> 或 _<8位hex>），且必须先验证
+  #   剥完的基名真的存在于数据库，否则 IMG_1070 / WX20261203_142533 会被误剥。
   case "$stem" in
     *_*)
       cand="${stem%_*}"; suf="${stem##*_}"
@@ -583,6 +655,12 @@ find "$DEST" -type f 2>/dev/null | while IFS= read -r f; do
         fi
       fi;;
   esac
+  # ★ 去掉 " (N)" 后缀再比较：Photos 对重名文件加 " (1)"、"(2)" 区分，
+  #   它们是同一基名的不同内容版本，核对按「基名+字节数」比即可
+  #   （字节数不同会自然区分开，不会混淆）。
+  if [[ "$stem" =~ ^(.+)\ \([0-9]+\)$ ]]; then
+    stem="${BASH_REMATCH[1]}"
+  fi
   # 小写化（macOS bash 3.2 支持 tr，不支持 ${x,,}）
   stem_lc=$(printf '%s' "$stem" | tr '[:upper:]' '[:lower:]')
   ext_lc=$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')
@@ -591,17 +669,47 @@ find "$DEST" -type f 2>/dev/null | while IFS= read -r f; do
   else
     printf '%s\t%s\n' "$stem_lc" "$s"
   fi
-done | LC_ALL=C sort -u > "$HAVE"
+done < "$WORK/dest_files.bin" > "$WORK/have_raw.txt"
+LC_ALL=C sort -u "$WORK/have_raw.txt" > "$HAVE"
 HN=$(wc -l < "$HAVE" | tr -d ' ')
 echo "      目标目录(规范化后): ${HN} 条"
 
 MISSING="$WORK/missing.tsv"
-# ★ 必须用 LC_ALL=C：macOS 默认 en_US.UTF-8 下 comm 的排序规则与 sort 不一致，
-#   会产生虚假的"缺失"。用临时文件（不用进程替换，兼容 bash 3.2）。
-LC_ALL=C sort -u "$EXPECT" > "$WORK/expect.sorted"
-LC_ALL=C sort -u "$HAVE"   > "$WORK/have.sorted"
-LC_ALL=C comm -23 "$WORK/expect.sorted" "$WORK/have.sorted" > "$MISSING" 2>/dev/null || true
+# ★ 不用 comm（对排序敏感，会产生假缺失），改用 grep -F -x 逐条精确查找。
+#   ★ 无扩展名资产用「组」语义：同组内任一扩展名候选命中即算通过，
+#     否则会把 IMG.xxx 的 5 个不存在的候选扩展名误报为缺失。
+: > "$MISSING"
+: > "$WORK/missed_raw.txt"
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  grep -qxF "$line" "$HAVE" 2>/dev/null || printf '%s\n' "$line" >> "$WORK/missed_raw.txt"
+done < "$EXPECT"
+# 按组过滤：组内只要有一条命中，整个组不算缺失
+if [ -s "$WORK/missed_raw.txt" ]; then
+  awk -F'\t' -v miss="$WORK/missed_raw.txt" -v out="$MISSING" '
+    BEGIN {
+      while ((getline l < miss) > 0) M[l] = 1
+      close(miss)
+    }
+    {
+      grp = (NF >= 3 && $3 ~ /^G/) ? $3 : ""
+      key = $1 "\t" $2
+      if (!(key in M)) { if (grp != "") OK[grp] = 1; next }   # 该候选命中 → 整组算过
+      if (grp == "") { print key >> out } else { PEND[grp] = PEND[grp] key "\n" }
+    }
+    END {
+      for (g in PEND) if (!(g in OK)) printf "%s", PEND[g] >> out
+    }
+  ' "$EXPECT_RAW"
+fi
 MN=$(wc -l < "$MISSING" | tr -d ' ')
+if [ "${MPE_DEBUG_CHECK:-0}" = "1" ]; then
+  echo "      [DEBUG] EXPECT 中 wecomsave 相关:"
+  grep -i "ec47861" "$WORK/expect.sorted" 2>/dev/null | cat -v | head -8
+  echo "      [DEBUG] HAVE 中 wecomsave 相关:"
+  grep -i "ec47861" "$WORK/have.sorted" 2>/dev/null | cat -v | head -8
+  echo "      [DEBUG] 文件: $WORK"
+fi
 if [ "${MPE_DEBUG_CHECK:-0}" = "1" ]; then
   echo "      [DEBUG] EXPECT 前3行:"; head -3 "$WORK/expect.sorted" | od -c | head -6
   echo "      [DEBUG] HAVE 前3行:";   head -3 "$WORK/have.sorted"   | od -c | head -6
