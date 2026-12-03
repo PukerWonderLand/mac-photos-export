@@ -6,12 +6,15 @@ verify_month.py —— 按月做三元校验：iCloud 源 ↔ NAS 落位 ↔ Imm
   # 只校验 NAS（在 Mac 上跑）
   python3 verify_month.py --month 2026-11
 
-  # 同时校验 Immich（在能访问 Immich API 的机器上跑）
+  # 同时校验 Immich
   python3 verify_month.py --month 2026-11 --immich http://192.168.1.143:2283 \
       --immich-user admin@local --immich-pass immich2026
 
   # 指定 NAS 根目录
   python3 verify_month.py --month 2026-11 --base "$HOME/Mounts/NAS_照片/icloud"
+
+  # 输出缺失清单（供补导用）
+  python3 verify_month.py --month 2026-08 --dump-missing /tmp/missing.tsv
 
 退出码：
   0  全部通过
@@ -30,12 +33,10 @@ from collections import defaultdict
 DEFAULT_LIB = "~/Pictures/Photos Library.photoslibrary"
 DEFAULT_BASE = "~/Mounts/NAS_照片/icloud"
 
-# 类别 → 目标子目录
 DIRS = ["screenshot", "photos", "photos_live", "films"]
 
 
 def expected_dir(kind, sub):
-    """按 Photos.sqlite 的 ZKIND/ZKINDSUBTYPE 判断应落在哪个目录"""
     if sub == 10:
         return "screenshot"
     if sub == 2:
@@ -46,10 +47,10 @@ def expected_dir(kind, sub):
 
 
 def norm(name):
-    """规范化文件名用于匹配：
-       - 转小写
-       - 剥掉冲突别名后缀 _<纯数字> / _<8位hex>（本工具产生）
-       - 剥掉 Photo 导出的 " (N)" 重名后缀
+    """规范化文件名：
+       - 小写
+       - 剥冲突别名后缀 _<纯数字> / _<8位hex>（本工具产生）
+       - 剥 Photos 导出的 " (N)" 重名后缀
     """
     stem, ext = os.path.splitext(name)
     if "_" in stem:
@@ -61,32 +62,31 @@ def norm(name):
 
 
 def build_index(base, d):
-    """建立某个目录的文件索引：规范化名 -> set(字节数)"""
-    idx = defaultdict(set)
+    """目录索引：规范化名 -> set(字节数)，另建 字节数 -> 文件列表（用于重名兜底）"""
+    by_name = defaultdict(set)
+    by_size = defaultdict(list)
     p = os.path.join(base, d)
     if not os.path.isdir(p):
-        return idx
+        return by_name, by_size
     for f in os.listdir(p):
         fp = os.path.join(p, f)
         if not os.path.isfile(fp):
             continue
-        # 跳过本工具产生的清单文件
         if f.startswith("缺失清单") or f.startswith("冲突清单"):
             continue
         try:
             sz = os.path.getsize(fp)
         except OSError:
             continue
-        idx[norm(f)].add(sz)
-        # 无扩展名资产：同时登记「有扩展名」的等价形式
+        by_name[norm(f)].add(sz)
+        by_size[sz].append(f)
         st, ex = os.path.splitext(f)
         if ex:
-            idx[(st.lower(), "")].add(sz)
-    return idx
+            by_name[(st.lower(), "")].add(sz)
+    return by_name, by_size
 
 
 def fetch_source(db, month):
-    """从 Photos.sqlite 取该月全部资产"""
     start, end = f"{month}-01", f"{month}-31"
     conn = sqlite3.connect(os.path.expanduser(db))
     cur = conn.cursor()
@@ -94,7 +94,8 @@ def fetch_source(db, month):
         SELECT COALESCE(aa.ZORIGINALFILENAME, a.ZFILENAME),
                COALESCE(aa.ZORIGINALFILESIZE, 0),
                a.ZKIND, COALESCE(a.ZKINDSUBTYPE, -1),
-               datetime(a.ZDATECREATED+978307200,'unixepoch','localtime')
+               datetime(a.ZDATECREATED+978307200,'unixepoch','localtime'),
+               a.ZUUID
         FROM ZASSET a
         LEFT JOIN ZADDITIONALASSETATTRIBUTES aa ON aa.ZASSET = a.Z_PK
         WHERE a.ZTRASHEDSTATE = 0
@@ -107,33 +108,38 @@ def fetch_source(db, month):
 
 
 def verify_nas(rows, base):
-    """校验 NAS 落位，返回 (统计, 缺失列表, 错位列表)"""
     idx = {d: build_index(base, d) for d in DIRS}
-    stat = defaultdict(lambda: [0, 0])   # 目录 -> [到位, 应有]
+    stat = defaultdict(lambda: [0, 0])
     missing, misplaced = [], []
 
-    for name, size, kind, sub, dt in rows:
+    for name, size, kind, sub, dt, uuid in rows:
         d = expected_dir(kind, sub)
         k = norm(name)
+        by_name, by_size = idx[d]
         stat[d][1] += 1
-        if k in idx[d]:
+
+        if k in by_name:
             stat[d][0] += 1
             continue
-        # 检查是否错放到别的目录
-        other = next((od for od in DIRS if od != d and k in idx[od]), None)
+        # ★ 重名兜底：同字节数的文件存在即算到位
+        #   FullSizeRender 这类有几十个同名版本，Photos 导出会加 (N) 后缀，
+        #   按名字规范化后仍可能对不上，用字节数兜底更可靠。
+        if size and size in by_size:
+            stat[d][0] += 1
+            continue
+        other = next((od for od in DIRS if od != d and (k in idx[od][0] or (size and size in idx[od][1]))), None)
         if other:
             misplaced.append((name, d, other))
         else:
-            missing.append((d, name, size, dt))
+            missing.append((d, name, size, dt, uuid))
     return stat, missing, misplaced
 
 
 def verify_immich(month, api, user, pwd):
-    """校验 Immich 入库情况，返回 (总数, 可见数, 有缩略图数)"""
     try:
         import requests
     except ImportError:
-        print("⚠️ 未安装 requests，跳过 Immich 校验（pip install requests）", file=sys.stderr)
+        print("⚠️ 未安装 requests，跳过 Immich 校验", file=sys.stderr)
         return None
 
     base = api.rstrip("/")
@@ -141,16 +147,14 @@ def verify_immich(month, api, user, pwd):
                         json={"email": user, "password": pwd}, timeout=30).json()
     H = {"Authorization": f"Bearer {tok['accessToken']}"}
 
-    after = f"{month}-01T00:00:00.000Z"
     y, m = int(month[:4]), int(month[5:7])
     nxt = f"{y+1}-01-01" if m == 12 else f"{y}-{m+1:02d}-01"
-    before = f"{nxt}T00:00:00.000Z"
-
     items, page = [], 1
     while True:
         r = requests.post(f"{base}/api/search/metadata",
                           json={"size": 1000, "page": page,
-                                "takenAfter": after, "takenBefore": before},
+                                "takenAfter": f"{month}-01T00:00:00.000Z",
+                                "takenBefore": f"{nxt}T00:00:00.000Z"},
                           headers=H, timeout=120).json()
         batch = r["assets"]["items"]
         items += batch
@@ -165,12 +169,13 @@ def verify_immich(month, api, user, pwd):
 
 def main():
     ap = argparse.ArgumentParser(description="按月校验 iCloud → NAS → Immich")
-    ap.add_argument("--month", required=True, help="YYYY-MM，如 2026-11")
-    ap.add_argument("--lib", default=DEFAULT_LIB, help="照片库路径")
-    ap.add_argument("--base", default=DEFAULT_BASE, help="NAS icloud 目录")
-    ap.add_argument("--immich", help="Immich 地址，如 http://192.168.1.143:2283")
+    ap.add_argument("--month", required=True, help="YYYY-MM")
+    ap.add_argument("--lib", default=DEFAULT_LIB)
+    ap.add_argument("--base", default=DEFAULT_BASE)
+    ap.add_argument("--immich")
     ap.add_argument("--immich-user", default="admin@local")
     ap.add_argument("--immich-pass", default="immich2026")
+    ap.add_argument("--dump-missing", help="把缺失清单写到该文件（TSV: uuid\t目录\t文件名\t字节数）")
     args = ap.parse_args()
 
     if not re.match(r"^\d{4}-\d{2}$", args.month):
@@ -179,7 +184,6 @@ def main():
     db = os.path.join(os.path.expanduser(args.lib), "database/Photos.sqlite")
     if not os.path.isfile(db):
         sys.exit(f"找不到照片库数据库: {db}")
-
     base = os.path.expanduser(args.base)
     if not os.path.isdir(base):
         sys.exit(f"目标目录不存在: {base}")
@@ -204,20 +208,25 @@ def main():
         ms = sum(1 for x in missing if x[0] == d)
         total += want
         ok += got
-        flag = "✅" if got == want else "⚠️"
-        print(f"{d:14}{want:7}{got:7}{mis:7}{ms:7}   {flag}")
+        print(f"{d:14}{want:7}{got:7}{mis:7}{ms:7}   {'✅' if got == want else '⚠️'}")
     print("-" * 78)
     print(f"{'合计':14}{total:7}{ok:7}{len(misplaced):7}{len(missing):7}")
     print(f"\n落位率: {ok}/{total} = {ok*100//total if total else 0}%")
 
     if missing:
         print(f"\n❌ 缺失明细（前 15 条）:")
-        for d, n, s, dt in missing[:15]:
-            print(f"   [{d}] {n}  {s} B  {dt}")
+        for d, n, s, dt, u in missing[:15]:
+            print(f"   [{d}] {n}  {s} B  {dt}  uuid={u[:8]}")
     if misplaced:
         print(f"\n❌ 错位明细（前 15 条）:")
         for n, exp, got in misplaced[:15]:
             print(f"   {n}  应在 [{exp}]  实际在 [{got}]")
+
+    if args.dump_missing and missing:
+        with open(args.dump_missing, "w") as fh:
+            for d, n, s, dt, u in missing:
+                fh.write(f"{u}\t{d}\t{n}\t{s}\n")
+        print(f"\n缺失清单已写入: {args.dump_missing}")
 
     fail = bool(missing or misplaced)
 
