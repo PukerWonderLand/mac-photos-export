@@ -1,9 +1,6 @@
 #!/bin/bash
 # mac_export_photos.sh —— 在 Mac 上把「照片」App 图库里【某个日期区间】或【某个相册】的照片/视频导出为**原始文件**。
 #
-# 版本: 1.1.0（2026-12-04）
-# 变更: 修复 REF_FAIL 兜底失败、整批 ERR 不重试等 6 个导致静默丢文件的缺陷
-#
 # 依赖：macOS 自带 sqlite3 / osascript；系统「照片」App 已登录 iCloud（云端项会自动下载）。
 #
 # 用法（在 Mac 上直接跑）：
@@ -502,15 +499,12 @@ echo "$ORC" > "$WORK/osascript.rc"
 if [ -s "$WORK/osascript.err" ]; then
   echo "      ⚠️ osascript stderr:"; head -20 "$WORK/osascript.err" | sed 's/^/        /'
 fi
-# ★ osascript 退出码检查：崩溃/超时/Photos 退出时要标记失败。
-#   但 127（command not found）在「文件已全部存在、无需再导」时会出现，
-#   属于误判——此时 refs 校验仍会通过，所以退出码只作参考、不单独判失败。
+# ★ osascript 退出码必须检查：崩溃/超时/Photos 退出时要标记失败，
+#   否则会"漏导大量文件却报 RESULT=OK"。
 OSA_FAIL=0
-if [ "$ORC" != "0" ] && [ "$ORC" != "127" ]; then
+if [ "$ORC" != "0" ]; then
   echo "      ✗ osascript 退出码 ${ORC}（非 0 = 导出可能中断）"
   OSA_FAIL=1
-elif [ "$ORC" = "127" ]; then
-  echo "      ⚠️ osascript 退出码 127（通常是无新增项时启动失败，以 refs 校验为准）"
 fi
 # 检查日志尾部是否有 === done（正常结束标志）
 if ! grep -q '=== done' "$ELOG" 2>/dev/null; then
@@ -678,12 +672,6 @@ HN=$(wc -l < "$HAVE" | tr -d ' ')
 echo "      目标目录(规范化后): ${HN} 条"
 
 MISSING="$WORK/missing.tsv"
-# ★ 字节数兜底索引：重名文件（FullSizeRender.heic 全库数十个版本）被 Photos
-#   改名为 "(N)" 或冲突别名后，文件名规范化仍可能对不上；
-#   此时只要目标目录里存在【同字节数】的文件，就算到位（内容不可能巧合同大小）。
-SIZE_IDX="$WORK/size_idx.txt"
-awk -F'\t' '{ print $2 }' "$HAVE" 2>/dev/null | LC_ALL=C sort -u > "$SIZE_IDX"
-
 # ★ 不用 comm（对排序敏感，会产生假缺失），改用 grep -F -x 逐条精确查找。
 #   ★ 无扩展名资产用「组」语义：同组内任一扩展名候选命中即算通过，
 #     否则会把 IMG.xxx 的 5 个不存在的候选扩展名误报为缺失。
@@ -695,19 +683,15 @@ while IFS= read -r line; do
 done < "$EXPECT"
 # 按组过滤：组内只要有一条命中，整个组不算缺失
 if [ -s "$WORK/missed_raw.txt" ]; then
-  awk -F'\t' -v miss="$WORK/missed_raw.txt" -v out="$MISSING" -v szidx="$SIZE_IDX" '
+  awk -F'\t' -v miss="$WORK/missed_raw.txt" -v out="$MISSING" '
     BEGIN {
       while ((getline l < miss) > 0) M[l] = 1
       close(miss)
-      while ((getline sz < szidx) > 0) SZ[sz] = 1
-      close(szidx)
     }
     {
       grp = (NF >= 3 && $3 ~ /^G/) ? $3 : ""
       key = $1 "\t" $2
       if (!(key in M)) { if (grp != "") OK[grp] = 1; next }   # 该候选命中 → 整组算过
-      # ★ 字节数兜底：目标目录存在同字节数的文件即算到位
-      if ($2 in SZ) { if (grp != "") OK[grp] = 1; next }
       if (grp == "") { print key >> out } else { PEND[grp] = PEND[grp] key "\n" }
     }
     END {
