@@ -195,15 +195,16 @@ grep -o 'refs=[0-9]*' "$ELOG" | cut -d= -f2 | paste -sd+ - | bc
 # ③ 批次 export 报错
 grep -c '  ERR ' "$ELOG"
 
-# ④ 兜底是否把每一项都补上了（"补:" 行数应与 REF_FAIL 行数一致）
+# ④ 兜底是否把每一项都补上了（"补:" 与"仅云端"行数之和应等于 REF_FAIL 行数）
 grep -c 'REF_FAIL' "$ELOG"
 grep -c '      补: ' "$ELOG"
 
 # ⑤ 仍未补上的（仅云端）
 grep '仅云端' "$ELOG"
 
-# ⑥ 有没有 cp 报错却仍然 RESULT=OK
-grep -E 'cp:|RESULT=' "$ELOG"
+# ⑥ 看最终结论与是否留下缺失清单
+grep 'RESULT=' "$ELOG"   # 或把 stdout 重定向到日志后看该文件
+ls "$DEST"/缺失清单-*.txt 2>/dev/null
 ```
 
 ### 4.3 期望结果
@@ -224,8 +225,8 @@ grep -E 'cp:|RESULT=' "$ELOG"
 |---|---|---|
 | 兜底 `cp` 失败只 echo | 静默漏文件，统计不受影响 | 兜底路径必须参与计数与退出码（审计已提出，见 3.2） |
 | 只信 `RESULT=OK` | 少了 9 个文件也没报 | `refs` 求和与逐项核对必须同时看 |
-| 把 REF_FAIL 误当「云端未下载」 | 补了一遍其实本地有 | 兜底先查 `originals/` 是否存在，不存在才是云端 |
-| 用 `--kind` 避开 | 换类别只是换了一批，REF_FAIL 照样可能出现 | 它是按 id 的，与类别无关 |
+| 把 REF_FAIL 一律当成「云端未下载」 | 本地 `originals/` 里其实有文件，白等下载 | 兜底先查 `originals/` 是否存在，不存在才是云端 |
+| 以为换个 `--kind` 就能绕开 | REF_FAIL 是按 item id 发生的，不随类别改变 | 换类别只改变集合，不解决个别项引用失败 |
 
 ---
 
